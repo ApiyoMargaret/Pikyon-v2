@@ -39,6 +39,7 @@ class RequestQueue {
     if (this.pending.length === 0) return
 
     const next = this.pending.shift()
+    if (!next) return
     this.active = true
 
     next.request
@@ -92,6 +93,7 @@ async function refreshToken(): Promise<void> {
     const response = await api.post("/auth/refresh", {})
     // Store new tokens - handled by auth interceptor / auth store
     // The response should contain new access token
+    void response
   } catch (err) {
     // If refresh fails, logout
     // TODO: Dispatch logout action
