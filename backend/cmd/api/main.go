@@ -18,6 +18,7 @@ import (
 
 	"github.com/ApiyoMargaret/Pikyon-v2/backend/config"
 	"github.com/ApiyoMargaret/Pikyon-v2/backend/internal/auth"
+	"github.com/ApiyoMargaret/Pikyon-v2/backend/internal/email"
 )
 
 // @title Pikyon API
@@ -71,11 +72,25 @@ func main() {
 		AccessTokenDuration:  cfg.AccessTokenDuration,
 		RefreshTokenDuration: cfg.RefreshTokenDuration,
 		RotationGracePeriod:  cfg.RotationGracePeriod,
+		FrontendBaseURL:      cfg.FrontendBaseURL,
+		GoogleClientID:       cfg.GoogleClientID,
+		GoogleClientSecret:   cfg.GoogleClientSecret,
+		GoogleRedirectURL:    cfg.GoogleRedirectURL,
 	}
 
 	authRepo := auth.NewRepository(db)
 	authSvc := auth.NewService(authRepo, authConfig)
-	authHandler := auth.NewHandler(authSvc)
+
+	emailSvc := email.NewEmailService(email.Config{
+		APIKey:       cfg.BrevoAPIKey,
+		From:         cfg.EmailFrom,
+		FromName:     cfg.EmailFromName,
+		SMTPHost:     cfg.BrevoSMTPHost,
+		SMTPPort:     cfg.BrevoSMTPPort,
+		SMTPUsername: cfg.BrevoSMTPUsername,
+		SMTPPassword: cfg.BrevoSMTPPassword,
+	})
+	authHandler := auth.NewHandler(authSvc).WithEmail(emailSvc, cfg.FrontendBaseURL).WithEnvironment(cfg.Environment)
 
 	// 4. Start Background Session Worker
 	workerCtx, cancelWorker := context.WithCancel(context.Background())
@@ -93,15 +108,7 @@ func main() {
 
 	// 6. Register Auth Routes
 	authMiddleware := auth.AuthMiddleware(authSvc)
-	authGroup := router.Group("/api/v1/auth")
-	{
-		authGroup.POST("/register", authHandler.Register)
-		authGroup.POST("/login", authHandler.Login)
-		authGroup.POST("/refresh", authHandler.RefreshToken)
-
-		// Protected endpoints
-		authGroup.POST("/logout", authMiddleware, authHandler.Logout)
-	}
+	authHandler.RegisterRoutes(router.Group("/api/v1"), authMiddleware)
 
 	// 7. Setup HTTP Server
 	srv := &http.Server{
