@@ -9,5 +9,15 @@ export default defineConfig({
     alias: {
       "@": path.resolve(__dirname, "./src"),
     },
+    // Prefer TypeScript sources so stale/generated .js files can't shadow them.
+    extensions: [".tsx", ".ts", ".jsx", ".js", ".mjs", ".json"],
+  },
+  server: {
+    proxy: {
+      "/api": {
+        target: process.env.VITE_API_PROXY_TARGET || "http://localhost:8080",
+        changeOrigin: true,
+      },
+    },
   },
 })
