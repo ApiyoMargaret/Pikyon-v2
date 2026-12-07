@@ -63,7 +63,9 @@ CREATE POLICY users_update_own ON users FOR UPDATE USING (auth.uid() = id);
 CREATE TABLE sessions (
     id                  UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     user_id             UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    refresh_token_hash  TEXT NOT NULL UNIQUE,  -- bcrypt, raw token never stored
+    refresh_token_hash  TEXT NOT NULL UNIQUE,  -- SHA-256 digest of a 256-bit
+    -- ^ random token; deterministic so /auth/refresh can look it up without
+    --   the user id. Raw refresh tokens are never stored (ADR-016).
     rotated_from        UUID REFERENCES sessions(id) ON DELETE SET NULL,
     -- ^ added: tracks refresh-token rotation chain for anomaly
     --   detection, required since refresh tokens now live in
