@@ -7,15 +7,24 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"golang.org/x/crypto/bcrypt"
 )
 
-// MockRepository is a mock implementation of the Repository interface for unit tests
+// MockRepository is a mock implementation of the Repository interface for unit tests.
 type MockRepository struct {
 	mock.Mock
 }
 
-func (m *MockRepository) CreateUser(ctx context.Context, email, passwordHash, fullName string) (*User, error) {
-	args := m.Called(ctx, email, passwordHash, fullName)
+func (m *MockRepository) CreateUser(ctx context.Context, email, passwordHash, name string) (*User, error) {
+	args := m.Called(ctx, email, passwordHash, name)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*User), args.Error(1)
+}
+
+func (m *MockRepository) CreateGoogleUser(ctx context.Context, email, name, googleID string) (*User, error) {
+	args := m.Called(ctx, email, name, googleID)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
@@ -38,31 +47,62 @@ func (m *MockRepository) GetUserByID(ctx context.Context, id string) (*User, err
 	return args.Get(0).(*User), args.Error(1)
 }
 
+func (m *MockRepository) GetUserByGoogleID(ctx context.Context, googleID string) (*User, error) {
+	args := m.Called(ctx, googleID)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*User), args.Error(1)
+}
+
+func (m *MockRepository) LinkGoogleID(ctx context.Context, userID, googleID string) error {
+	args := m.Called(ctx, userID, googleID)
+	return args.Error(0)
+}
+
+func (m *MockRepository) MarkEmailVerified(ctx context.Context, userID string) error {
+	args := m.Called(ctx, userID)
+	return args.Error(0)
+}
+
+func (m *MockRepository) UpdatePassword(ctx context.Context, userID, passwordHash string) error {
+	args := m.Called(ctx, userID, passwordHash)
+	return args.Error(0)
+}
+
 func (m *MockRepository) CreateSession(ctx context.Context, session *Session) error {
 	args := m.Called(ctx, session)
 	return args.Error(0)
 }
 
-func (m *MockRepository) GetSessionByRefreshToken(ctx context.Context, refreshToken string) (*Session, error) {
-	args := m.Called(ctx, refreshToken)
+func (m *MockRepository) GetSessionByRefreshTokenHash(ctx context.Context, hash string) (*Session, error) {
+	args := m.Called(ctx, hash)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
 	return args.Get(0).(*Session), args.Error(1)
 }
 
-func (m *MockRepository) UpdateSessionRotation(ctx context.Context, session *Session) error {
-	args := m.Called(ctx, session)
+func (m *MockRepository) GetSessionByRotatedFrom(ctx context.Context, sessionID string) (*Session, error) {
+	args := m.Called(ctx, sessionID)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+	return args.Get(0).(*Session), args.Error(1)
+}
+
+func (m *MockRepository) RevokeSession(ctx context.Context, sessionID string) error {
+	args := m.Called(ctx, sessionID)
 	return args.Error(0)
 }
 
-func (m *MockRepository) DeleteSession(ctx context.Context, refreshToken string) error {
-	args := m.Called(ctx, refreshToken)
-	return args.Error(0)
-}
-
-func (m *MockRepository) BlockUserSessions(ctx context.Context, userID string) error {
+func (m *MockRepository) RevokeUserSessions(ctx context.Context, userID string) error {
 	args := m.Called(ctx, userID)
+	return args.Error(0)
+}
+
+func (m *MockRepository) DeleteSession(ctx context.Context, refreshTokenHash string) error {
+	args := m.Called(ctx, refreshTokenHash)
 	return args.Error(0)
 }
 
@@ -71,7 +111,12 @@ func (m *MockRepository) DeleteExpiredSessions(ctx context.Context, gracePeriod 
 	return args.Get(0).(int64), args.Error(1)
 }
 
-// Helper function to setup testing instance
+func (m *MockRepository) HasTrustedDevice(ctx context.Context, userID, deviceInfo, ipAddress string) (bool, error) {
+	args := m.Called(ctx, userID, deviceInfo, ipAddress)
+	return args.Bool(0), args.Error(1)
+}
+
+// setupTestService builds a service with deterministic test configuration.
 func setupTestService(mockRepo *MockRepository) Service {
 	cfg := Config{
 		JWTSecret:            "test-secret-key-32-bytes-minimum!!",
@@ -89,24 +134,25 @@ func TestRegister_Success(t *testing.T) {
 
 	email := "test@example.com"
 	password := "SecurePassword123"
-	fullName := "Margaret Apiyo"
+	name := "Margaret Apiyo"
 
 	mockRepo.On("GetUserByEmail", ctx, email).Return((*User)(nil), nil)
-	mockRepo.On("CreateUser", ctx, email, mock.AnythingOfType("string"), fullName).
+	mockRepo.On("CreateUser", ctx, email, mock.AnythingOfType("string"), name).
 		Return(&User{
 			ID:        "user-uuid-123",
 			Email:     email,
-			FullName:  fullName,
+			Name:      name,
+			IsActive:  true,
 			CreatedAt: time.Now(),
 			UpdatedAt: time.Now(),
 		}, nil)
 
-	user, err := svc.Register(ctx, email, password, fullName)
+	user, err := svc.Register(ctx, email, password, name)
 
 	assert.NoError(t, err)
 	assert.NotNil(t, user)
 	assert.Equal(t, email, user.Email)
-	assert.Equal(t, fullName, user.FullName)
+	assert.Equal(t, name, user.Name)
 	mockRepo.AssertExpectations(t)
 }
 
@@ -127,47 +173,119 @@ func TestRegister_DuplicateEmail(t *testing.T) {
 	mockRepo.AssertExpectations(t)
 }
 
+func TestLogin_UnknownEmail(t *testing.T) {
+	mockRepo := new(MockRepository)
+	svc := setupTestService(mockRepo)
+	ctx := context.Background()
+
+	mockRepo.On("GetUserByEmail", ctx, "nobody@example.com").Return((*User)(nil), nil)
+
+	tokens, user, newDevice, err := svc.Login(ctx, "nobody@example.com", "Password123", "agent", "127.0.0.1")
+
+	assert.ErrorIs(t, err, ErrInvalidCredentials)
+	assert.Nil(t, tokens)
+	assert.Nil(t, user)
+	assert.False(t, newDevice)
+	mockRepo.AssertExpectations(t)
+}
+
+func TestLogin_UnverifiedEmail_Rejected(t *testing.T) {
+	mockRepo := new(MockRepository)
+	svc := setupTestService(mockRepo)
+	ctx := context.Background()
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("Password123"), bcrypt.DefaultCost)
+	assert.NoError(t, err)
+
+	user := &User{
+		ID:            "user-uuid-123",
+		Email:         "unverified@example.com",
+		PasswordHash:  string(hash),
+		IsActive:      true,
+		EmailVerified: false,
+	}
+	mockRepo.On("GetUserByEmail", ctx, user.Email).Return(user, nil)
+
+	tokens, gotUser, newDevice, err := svc.Login(ctx, user.Email, "Password123", "agent", "127.0.0.1")
+
+	assert.ErrorIs(t, err, ErrEmailNotVerified)
+	assert.Nil(t, tokens)
+	assert.Nil(t, gotUser)
+	assert.False(t, newDevice)
+	mockRepo.AssertExpectations(t)
+}
+
+func TestRefreshToken_Rotation_Success(t *testing.T) {
+	mockRepo := new(MockRepository)
+	svc := setupTestService(mockRepo)
+	ctx := context.Background()
+
+	rawToken := "old_refresh_token_123"
+	now := time.Now()
+
+	session := &Session{
+		ID:               "session-1",
+		UserID:           "user-uuid-123",
+		RefreshTokenHash: hashRefreshToken(rawToken),
+		IsRevoked:        false,
+		ExpiresAt:        now.Add(24 * time.Hour),
+		CreatedAt:        now,
+	}
+
+	mockRepo.On("GetSessionByRefreshTokenHash", ctx, hashRefreshToken(rawToken)).Return(session, nil)
+	mockRepo.On("GetUserByID", ctx, session.UserID).
+		Return(&User{ID: session.UserID, IsActive: true}, nil)
+	mockRepo.On("CreateSession", ctx, mock.AnythingOfType("*auth.Session")).Return(nil)
+	mockRepo.On("RevokeSession", ctx, session.ID).Return(nil)
+
+	tokens, err := svc.RefreshToken(ctx, rawToken, "TestAgent", "127.0.0.1")
+
+	assert.NoError(t, err)
+	assert.NotNil(t, tokens)
+	assert.NotEmpty(t, tokens.RefreshToken)
+	assert.NotEqual(t, rawToken, tokens.RefreshToken)
+	mockRepo.AssertExpectations(t)
+}
+
 func TestRefreshToken_Rotation_InGracePeriod(t *testing.T) {
 	mockRepo := new(MockRepository)
 	svc := setupTestService(mockRepo)
 	ctx := context.Background()
 
 	oldToken := "old_refresh_token_123"
-	replacementToken := "new_refresh_token_456"
-	userID := "user-uuid-123"
 	now := time.Now()
-	rotatedAt := now.Add(-5 * time.Second) // Rotated 5s ago (within 30s grace period)
 
 	session := &Session{
 		ID:               "session-1",
-		UserID:           userID,
-		RefreshToken:     oldToken,
-		IsBlocked:        false,
+		UserID:           "user-uuid-123",
+		RefreshTokenHash: hashRefreshToken(oldToken),
+		IsRevoked:        true,
 		ExpiresAt:        now.Add(24 * time.Hour),
-		RotatedAt:        &rotatedAt,
-		ReplacementToken: &replacementToken,
+		CreatedAt:        now,
+	}
+	child := &Session{
+		ID:               "session-2",
+		UserID:           session.UserID,
+		RefreshTokenHash: hashRefreshToken("child"),
+		IsRevoked:        false,
+		ExpiresAt:        now.Add(24 * time.Hour),
+		CreatedAt:        now.Add(-5 * time.Second), // rotated 5s ago (within 30s grace)
 	}
 
-	replacementSession := &Session{
-		ID:           "session-2",
-		UserID:       userID,
-		RefreshToken: replacementToken,
-		IsBlocked:    false,
-		ExpiresAt:    now.Add(24 * time.Hour),
-	}
-
-	mockRepo.On("GetSessionByRefreshToken", ctx, oldToken).Return(session, nil)
-	mockRepo.On("GetSessionByRefreshToken", ctx, replacementToken).Return(replacementSession, nil)
+	mockRepo.On("GetSessionByRefreshTokenHash", ctx, hashRefreshToken(oldToken)).Return(session, nil)
+	mockRepo.On("GetSessionByRotatedFrom", ctx, session.ID).Return(child, nil)
+	mockRepo.On("RevokeSession", ctx, child.ID).Return(nil)
+	mockRepo.On("CreateSession", ctx, mock.AnythingOfType("*auth.Session")).Return(nil)
 
 	tokens, err := svc.RefreshToken(ctx, oldToken, "TestAgent", "127.0.0.1")
 
 	assert.NoError(t, err)
 	assert.NotNil(t, tokens)
-	assert.Equal(t, replacementToken, tokens.RefreshToken)
+	assert.NotEmpty(t, tokens.RefreshToken)
 	mockRepo.AssertExpectations(t)
 }
 
-func TestRefreshToken_ReuseDetection_BlocksUser(t *testing.T) {
+func TestRefreshToken_ReuseDetection_RevokesUser(t *testing.T) {
 	mockRepo := new(MockRepository)
 	svc := setupTestService(mockRepo)
 	ctx := context.Background()
@@ -175,24 +293,85 @@ func TestRefreshToken_ReuseDetection_BlocksUser(t *testing.T) {
 	oldToken := "compromised_token"
 	userID := "user-uuid-123"
 	now := time.Now()
-	rotatedAt := now.Add(-60 * time.Second) // Rotated 60s ago (exceeds 30s grace window)
 
 	session := &Session{
-		ID:           "session-1",
-		UserID:       userID,
-		RefreshToken: oldToken,
-		IsBlocked:    false,
-		ExpiresAt:    now.Add(24 * time.Hour),
-		RotatedAt:    &rotatedAt,
+		ID:               "session-1",
+		UserID:           userID,
+		RefreshTokenHash: hashRefreshToken(oldToken),
+		IsRevoked:        true,
+		ExpiresAt:        now.Add(24 * time.Hour),
+		CreatedAt:        now.Add(-10 * time.Minute),
 	}
 
-	mockRepo.On("GetSessionByRefreshToken", ctx, oldToken).Return(session, nil)
-	mockRepo.On("BlockUserSessions", ctx, userID).Return(nil)
+	mockRepo.On("GetSessionByRefreshTokenHash", ctx, hashRefreshToken(oldToken)).Return(session, nil)
+	mockRepo.On("GetSessionByRotatedFrom", ctx, session.ID).Return((*Session)(nil), nil)
+	mockRepo.On("RevokeUserSessions", ctx, userID).Return(nil)
 
 	tokens, err := svc.RefreshToken(ctx, oldToken, "AttackerAgent", "192.168.1.1")
 
 	assert.ErrorIs(t, err, ErrSessionBlocked)
 	assert.Nil(t, tokens)
+	mockRepo.AssertExpectations(t)
+}
+
+func TestVerifyEmail_Success(t *testing.T) {
+	mockRepo := new(MockRepository)
+	svc := setupTestService(mockRepo)
+	ctx := context.Background()
+
+	user := &User{ID: "user-uuid-123", Email: "test@example.com", Name: "Test"}
+	token, err := svc.GenerateEmailVerificationToken(user)
+	assert.NoError(t, err)
+
+	mockRepo.On("MarkEmailVerified", ctx, user.ID).Return(nil)
+
+	assert.NoError(t, svc.VerifyEmail(ctx, token))
+	mockRepo.AssertExpectations(t)
+}
+
+func TestValidateAccessToken_RejectsVerificationToken(t *testing.T) {
+	mockRepo := new(MockRepository)
+	svc := setupTestService(mockRepo)
+
+	user := &User{ID: "user-uuid-123", Email: "test@example.com"}
+	token, err := svc.GenerateEmailVerificationToken(user)
+	assert.NoError(t, err)
+
+	_, err = svc.ValidateAccessToken(token)
+	assert.ErrorIs(t, err, ErrInvalidToken)
+}
+
+func TestResetPassword_Success(t *testing.T) {
+	mockRepo := new(MockRepository)
+	svc := setupTestService(mockRepo)
+	ctx := context.Background()
+
+	existing := &User{ID: "user-uuid-123", Email: "test@example.com", Name: "Test", IsActive: true}
+	mockRepo.On("GetUserByEmail", ctx, existing.Email).Return(existing, nil)
+
+	user, token, err := svc.ForgotPassword(ctx, existing.Email)
+	assert.NoError(t, err)
+	assert.NotNil(t, user)
+	assert.NotEmpty(t, token)
+
+	mockRepo.On("UpdatePassword", ctx, existing.ID, mock.AnythingOfType("string")).Return(nil)
+	mockRepo.On("RevokeUserSessions", ctx, existing.ID).Return(nil)
+
+	assert.NoError(t, svc.ResetPassword(ctx, token, "NewPassword123"))
+	mockRepo.AssertExpectations(t)
+}
+
+func TestForgotPassword_UnknownEmail_DoesNotLeak(t *testing.T) {
+	mockRepo := new(MockRepository)
+	svc := setupTestService(mockRepo)
+	ctx := context.Background()
+
+	mockRepo.On("GetUserByEmail", ctx, "missing@example.com").Return((*User)(nil), nil)
+
+	user, token, err := svc.ForgotPassword(ctx, "missing@example.com")
+	assert.NoError(t, err)
+	assert.Nil(t, user)
+	assert.Empty(t, token)
 	mockRepo.AssertExpectations(t)
 }
 

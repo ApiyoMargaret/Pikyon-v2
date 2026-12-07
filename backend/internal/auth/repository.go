@@ -9,15 +9,23 @@ import (
 )
 
 type Repository interface {
-	CreateUser(ctx context.Context, email, passwordHash, fullName string) (*User, error)
+	CreateUser(ctx context.Context, email, passwordHash, name string) (*User, error)
+	CreateGoogleUser(ctx context.Context, email, name, googleID string) (*User, error)
 	GetUserByEmail(ctx context.Context, email string) (*User, error)
 	GetUserByID(ctx context.Context, id string) (*User, error)
+	GetUserByGoogleID(ctx context.Context, googleID string) (*User, error)
+	LinkGoogleID(ctx context.Context, userID, googleID string) error
+	MarkEmailVerified(ctx context.Context, userID string) error
+	UpdatePassword(ctx context.Context, userID, passwordHash string) error
+
 	CreateSession(ctx context.Context, session *Session) error
-	GetSessionByRefreshToken(ctx context.Context, refreshToken string) (*Session, error)
-	UpdateSessionRotation(ctx context.Context, session *Session) error
-	DeleteSession(ctx context.Context, refreshToken string) error
-	BlockUserSessions(ctx context.Context, userID string) error
+	GetSessionByRefreshTokenHash(ctx context.Context, hash string) (*Session, error)
+	GetSessionByRotatedFrom(ctx context.Context, sessionID string) (*Session, error)
+	RevokeSession(ctx context.Context, sessionID string) error
+	RevokeUserSessions(ctx context.Context, userID string) error
+	DeleteSession(ctx context.Context, refreshTokenHash string) error
 	DeleteExpiredSessions(ctx context.Context, gracePeriod time.Duration) (int64, error)
+	HasTrustedDevice(ctx context.Context, userID, deviceInfo, ipAddress string) (bool, error)
 }
 
 type postgresRepository struct {
@@ -28,42 +36,84 @@ func NewRepository(db *sql.DB) Repository {
 	return &postgresRepository{db: db}
 }
 
-func (r *postgresRepository) CreateUser(ctx context.Context, email, passwordHash, fullName string) (*User, error) {
-	query := `
-		INSERT INTO users (email, password_hash, full_name)
-		VALUES ($1, $2, $3)
-		RETURNING id, email, password_hash, full_name, created_at, updated_at
-	`
-	user := &User{}
-	err := r.db.QueryRowContext(ctx, query, email, passwordHash, fullName).Scan(
+const userColumns = `
+	id, email, email_verified, name, avatar_url, password_hash, google_id,
+	totp_enabled, storage_used_bytes, is_active, created_at, updated_at
+`
+
+func scanUser(row interface{ Scan(...any) error }) (*User, error) {
+	var (
+		user      User
+		avatarURL sql.NullString
+		password  sql.NullString
+		googleID  sql.NullString
+	)
+	err := row.Scan(
 		&user.ID,
 		&user.Email,
-		&user.PasswordHash,
-		&user.FullName,
+		&user.EmailVerified,
+		&user.Name,
+		&avatarURL,
+		&password,
+		&googleID,
+		&user.TOTPEnabled,
+		&user.StorageUsedBytes,
+		&user.IsActive,
 		&user.CreatedAt,
 		&user.UpdatedAt,
 	)
+	if err != nil {
+		return nil, err
+	}
+	if avatarURL.Valid {
+		user.AvatarURL = &avatarURL.String
+	}
+	if password.Valid {
+		user.PasswordHash = password.String
+	}
+	if googleID.Valid {
+		user.GoogleID = &googleID.String
+	}
+	return &user, nil
+}
+
+func nullIfEmpty(value string) sql.NullString {
+	if value == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: value, Valid: true}
+}
+
+func (r *postgresRepository) CreateUser(ctx context.Context, email, passwordHash, name string) (*User, error) {
+	query := `
+		INSERT INTO users (email, password_hash, name)
+		VALUES ($1, $2, $3)
+		RETURNING ` + userColumns
+
+	user, err := scanUser(r.db.QueryRowContext(ctx, query, email, passwordHash, name))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create user: %w", err)
 	}
 	return user, nil
 }
 
-func (r *postgresRepository) GetUserByEmail(ctx context.Context, email string) (*User, error) {
+func (r *postgresRepository) CreateGoogleUser(ctx context.Context, email, name, googleID string) (*User, error) {
 	query := `
-		SELECT id, email, password_hash, full_name, created_at, updated_at
-		FROM users
-		WHERE email = $1
-	`
-	user := &User{}
-	err := r.db.QueryRowContext(ctx, query, email).Scan(
-		&user.ID,
-		&user.Email,
-		&user.PasswordHash,
-		&user.FullName,
-		&user.CreatedAt,
-		&user.UpdatedAt,
-	)
+		INSERT INTO users (email, name, google_id, email_verified)
+		VALUES ($1, $2, $3, TRUE)
+		RETURNING ` + userColumns
+
+	user, err := scanUser(r.db.QueryRowContext(ctx, query, email, name, googleID))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create google user: %w", err)
+	}
+	return user, nil
+}
+
+func (r *postgresRepository) GetUserByEmail(ctx context.Context, email string) (*User, error) {
+	query := `SELECT ` + userColumns + ` FROM users WHERE email = $1`
+
+	user, err := scanUser(r.db.QueryRowContext(ctx, query, email))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -74,20 +124,9 @@ func (r *postgresRepository) GetUserByEmail(ctx context.Context, email string) (
 }
 
 func (r *postgresRepository) GetUserByID(ctx context.Context, id string) (*User, error) {
-	query := `
-		SELECT id, email, password_hash, full_name, created_at, updated_at
-		FROM users
-		WHERE id = $1
-	`
-	user := &User{}
-	err := r.db.QueryRowContext(ctx, query, id).Scan(
-		&user.ID,
-		&user.Email,
-		&user.PasswordHash,
-		&user.FullName,
-		&user.CreatedAt,
-		&user.UpdatedAt,
-	)
+	query := `SELECT ` + userColumns + ` FROM users WHERE id = $1`
+
+	user, err := scanUser(r.db.QueryRowContext(ctx, query, id))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -97,47 +136,120 @@ func (r *postgresRepository) GetUserByID(ctx context.Context, id string) (*User,
 	return user, nil
 }
 
+func (r *postgresRepository) GetUserByGoogleID(ctx context.Context, googleID string) (*User, error) {
+	query := `SELECT ` + userColumns + ` FROM users WHERE google_id = $1`
+
+	user, err := scanUser(r.db.QueryRowContext(ctx, query, googleID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to get user by google id: %w", err)
+	}
+	return user, nil
+}
+
+func (r *postgresRepository) LinkGoogleID(ctx context.Context, userID, googleID string) error {
+	query := `
+		UPDATE users
+		SET google_id = $1, email_verified = TRUE, updated_at = NOW()
+		WHERE id = $2
+	`
+	if _, err := r.db.ExecContext(ctx, query, googleID, userID); err != nil {
+		return fmt.Errorf("failed to link google id: %w", err)
+	}
+	return nil
+}
+
+func (r *postgresRepository) MarkEmailVerified(ctx context.Context, userID string) error {
+	query := `
+		UPDATE users
+		SET email_verified = TRUE, updated_at = NOW()
+		WHERE id = $1
+	`
+	if _, err := r.db.ExecContext(ctx, query, userID); err != nil {
+		return fmt.Errorf("failed to mark email verified: %w", err)
+	}
+	return nil
+}
+
+func (r *postgresRepository) UpdatePassword(ctx context.Context, userID, passwordHash string) error {
+	query := `
+		UPDATE users
+		SET password_hash = $1, password_changed_at = NOW(), updated_at = NOW()
+		WHERE id = $2
+	`
+	if _, err := r.db.ExecContext(ctx, query, passwordHash, userID); err != nil {
+		return fmt.Errorf("failed to update password: %w", err)
+	}
+	return nil
+}
+
 func (r *postgresRepository) CreateSession(ctx context.Context, session *Session) error {
 	query := `
-		INSERT INTO sessions (user_id, refresh_token, user_agent, client_ip, is_blocked, expires_at)
+		INSERT INTO sessions (user_id, refresh_token_hash, rotated_from, device_info, ip_address, expires_at)
 		VALUES ($1, $2, $3, $4, $5, $6)
-		RETURNING id, created_at
+		RETURNING id, created_at, last_used_at
 	`
 	err := r.db.QueryRowContext(
 		ctx,
 		query,
 		session.UserID,
-		session.RefreshToken,
-		session.UserAgent,
-		session.ClientIP,
-		session.IsBlocked,
+		session.RefreshTokenHash,
+		session.RotatedFrom,
+		nullIfEmpty(session.DeviceInfo),
+		nullIfEmpty(session.IPAddress),
 		session.ExpiresAt,
-	).Scan(&session.ID, &session.CreatedAt)
+	).Scan(&session.ID, &session.CreatedAt, &session.LastUsedAt)
 	if err != nil {
 		return fmt.Errorf("failed to create session: %w", err)
 	}
 	return nil
 }
 
-func (r *postgresRepository) GetSessionByRefreshToken(ctx context.Context, refreshToken string) (*Session, error) {
-	query := `
-		SELECT id, user_id, refresh_token, user_agent, client_ip, is_blocked, expires_at, rotated_at, replacement_token, created_at
-		FROM sessions
-		WHERE refresh_token = $1
-	`
-	session := &Session{}
-	err := r.db.QueryRowContext(ctx, query, refreshToken).Scan(
+const sessionColumns = `
+	id, user_id, refresh_token_hash, rotated_from, device_info, ip_address,
+	expires_at, is_revoked, created_at, last_used_at
+`
+
+func scanSession(row interface{ Scan(...any) error }) (*Session, error) {
+	var (
+		session     Session
+		rotatedFrom sql.NullString
+		deviceInfo  sql.NullString
+		ipAddress   sql.NullString
+	)
+	err := row.Scan(
 		&session.ID,
 		&session.UserID,
-		&session.RefreshToken,
-		&session.UserAgent,
-		&session.ClientIP,
-		&session.IsBlocked,
+		&session.RefreshTokenHash,
+		&rotatedFrom,
+		&deviceInfo,
+		&ipAddress,
 		&session.ExpiresAt,
-		&session.RotatedAt,
-		&session.ReplacementToken,
+		&session.IsRevoked,
 		&session.CreatedAt,
+		&session.LastUsedAt,
 	)
+	if err != nil {
+		return nil, err
+	}
+	if rotatedFrom.Valid {
+		session.RotatedFrom = &rotatedFrom.String
+	}
+	if deviceInfo.Valid {
+		session.DeviceInfo = deviceInfo.String
+	}
+	if ipAddress.Valid {
+		session.IPAddress = ipAddress.String
+	}
+	return &session, nil
+}
+
+func (r *postgresRepository) GetSessionByRefreshTokenHash(ctx context.Context, hash string) (*Session, error) {
+	query := `SELECT ` + sessionColumns + ` FROM sessions WHERE refresh_token_hash = $1`
+
+	session, err := scanSession(r.db.QueryRowContext(ctx, query, hash))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
@@ -147,43 +259,76 @@ func (r *postgresRepository) GetSessionByRefreshToken(ctx context.Context, refre
 	return session, nil
 }
 
-func (r *postgresRepository) UpdateSessionRotation(ctx context.Context, session *Session) error {
+func (r *postgresRepository) GetSessionByRotatedFrom(ctx context.Context, sessionID string) (*Session, error) {
 	query := `
-		UPDATE sessions
-		SET rotated_at = $1, replacement_token = $2, is_blocked = $3
-		WHERE id = $4
+		SELECT ` + sessionColumns + `
+		FROM sessions
+		WHERE rotated_from = $1 AND is_revoked = FALSE AND expires_at > NOW()
+		ORDER BY created_at DESC
+		LIMIT 1
 	`
-	_, err := r.db.ExecContext(ctx, query, session.RotatedAt, session.ReplacementToken, session.IsBlocked, session.ID)
+
+	session, err := scanSession(r.db.QueryRowContext(ctx, query, sessionID))
 	if err != nil {
-		return fmt.Errorf("failed to update session rotation: %w", err)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to get replacement session: %w", err)
+	}
+	return session, nil
+}
+
+func (r *postgresRepository) RevokeSession(ctx context.Context, sessionID string) error {
+	query := `UPDATE sessions SET is_revoked = TRUE, last_used_at = NOW() WHERE id = $1`
+	if _, err := r.db.ExecContext(ctx, query, sessionID); err != nil {
+		return fmt.Errorf("failed to revoke session: %w", err)
 	}
 	return nil
 }
 
-func (r *postgresRepository) BlockUserSessions(ctx context.Context, userID string) error {
-	query := `UPDATE sessions SET is_blocked = true WHERE user_id = $1`
-	_, err := r.db.ExecContext(ctx, query, userID)
-	if err != nil {
-		return fmt.Errorf("failed to block user sessions: %w", err)
+func (r *postgresRepository) RevokeUserSessions(ctx context.Context, userID string) error {
+	query := `UPDATE sessions SET is_revoked = TRUE, last_used_at = NOW() WHERE user_id = $1`
+	if _, err := r.db.ExecContext(ctx, query, userID); err != nil {
+		return fmt.Errorf("failed to revoke user sessions: %w", err)
 	}
 	return nil
 }
 
-func (r *postgresRepository) DeleteSession(ctx context.Context, refreshToken string) error {
-	query := `DELETE FROM sessions WHERE refresh_token = $1`
-	_, err := r.db.ExecContext(ctx, query, refreshToken)
-	if err != nil {
+func (r *postgresRepository) HasTrustedDevice(ctx context.Context, userID, deviceInfo, ipAddress string) (bool, error) {
+	query := `
+		SELECT EXISTS (
+			SELECT 1
+			FROM sessions
+			WHERE user_id = $1
+			  AND is_revoked = FALSE
+			  AND expires_at > NOW()
+			  AND (
+				($2 <> '' AND device_info = $2)
+				OR ($3 <> '' AND ip_address::text = $3)
+			  )
+		)
+	`
+	var exists bool
+	if err := r.db.QueryRowContext(ctx, query, userID, deviceInfo, ipAddress).Scan(&exists); err != nil {
+		return false, fmt.Errorf("failed to check trusted device: %w", err)
+	}
+	return exists, nil
+}
+
+func (r *postgresRepository) DeleteSession(ctx context.Context, refreshTokenHash string) error {
+	query := `DELETE FROM sessions WHERE refresh_token_hash = $1`
+	if _, err := r.db.ExecContext(ctx, query, refreshTokenHash); err != nil {
 		return fmt.Errorf("failed to delete session: %w", err)
 	}
 	return nil
 }
 
 func (r *postgresRepository) DeleteExpiredSessions(ctx context.Context, gracePeriod time.Duration) (int64, error) {
-	// Prevents sweeping sessions actively relying on a rotation grace period
+	// Keep recently expired sessions around for the rotation grace period so
+	// a concurrent refresh retry can still be resolved.
 	query := `
-		DELETE FROM sessions 
-		WHERE expires_at < NOW() 
-		  AND (rotated_at IS NULL OR rotated_at < NOW() - $1::interval)
+		DELETE FROM sessions
+		WHERE expires_at < NOW() - $1::interval
 	`
 	intervalStr := fmt.Sprintf("%d seconds", int(gracePeriod.Seconds()))
 	res, err := r.db.ExecContext(ctx, query, intervalStr)
