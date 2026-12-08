@@ -189,6 +189,62 @@ func TestLogin_UnknownEmail(t *testing.T) {
 	mockRepo.AssertExpectations(t)
 }
 
+func TestLogin_NewDeviceFlag_TrueForUnrecognizedDevice(t *testing.T) {
+	mockRepo := new(MockRepository)
+	svc := setupTestService(mockRepo)
+	ctx := context.Background()
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("Password123"), bcrypt.DefaultCost)
+	assert.NoError(t, err)
+
+	user := &User{
+		ID:            "user-uuid-123",
+		Email:         "verified@example.com",
+		PasswordHash:  string(hash),
+		IsActive:      true,
+		EmailVerified: true,
+	}
+	mockRepo.On("GetUserByEmail", ctx, user.Email).Return(user, nil)
+	mockRepo.On("HasTrustedDevice", ctx, user.ID, "agent", "127.0.0.1").Return(false, nil)
+	mockRepo.On("CreateSession", ctx, mock.AnythingOfType("*auth.Session")).Return(nil)
+
+	tokens, gotUser, newDevice, err := svc.Login(ctx, user.Email, "Password123", "agent", "127.0.0.1")
+
+	assert.NoError(t, err)
+	assert.NotNil(t, tokens)
+	assert.Equal(t, user.ID, gotUser.ID)
+	assert.True(t, newDevice, "an unrecognized device should raise a login alert")
+	mockRepo.AssertExpectations(t)
+}
+
+func TestLogin_KnownDevice_NoAlert(t *testing.T) {
+	mockRepo := new(MockRepository)
+	svc := setupTestService(mockRepo)
+	ctx := context.Background()
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("Password123"), bcrypt.DefaultCost)
+	assert.NoError(t, err)
+
+	user := &User{
+		ID:            "user-uuid-123",
+		Email:         "verified@example.com",
+		PasswordHash:  string(hash),
+		IsActive:      true,
+		EmailVerified: true,
+	}
+	mockRepo.On("GetUserByEmail", ctx, user.Email).Return(user, nil)
+	mockRepo.On("HasTrustedDevice", ctx, user.ID, "agent", "127.0.0.1").Return(true, nil)
+	mockRepo.On("CreateSession", ctx, mock.AnythingOfType("*auth.Session")).Return(nil)
+
+	tokens, gotUser, newDevice, err := svc.Login(ctx, user.Email, "Password123", "agent", "127.0.0.1")
+
+	assert.NoError(t, err)
+	assert.NotNil(t, tokens)
+	assert.Equal(t, user.ID, gotUser.ID)
+	assert.False(t, newDevice, "a known device must not raise a login alert")
+	mockRepo.AssertExpectations(t)
+}
+
 func TestLogin_UnverifiedEmail_Rejected(t *testing.T) {
 	mockRepo := new(MockRepository)
 	svc := setupTestService(mockRepo)
