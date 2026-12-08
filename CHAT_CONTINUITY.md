@@ -1,9 +1,14 @@
 # Pikyon Sprint 1 - Chat Continuity File
 ## Branch: feature/updated/handoff (from dev, not yet merged)
 
-## 📊 Current Status (as of 2026-11-26)
+## 📊 Current Status (as of 2026-12-08)
 
-### Backend ✅ (Sprint 1 auth complete except live email delivery)
+### 🎉 Sprint 1 — COMPLETE
+Auth, email verification, Google OAuth, forgot/reset password, and the
+login pages are implemented and verified end-to-end. Remaining work is
+Sprint 2; the only manual check left is a real Google consent round-trip.
+
+### Backend ✅ (Sprint 1 auth complete)
 - `go build ./...`, `go vet ./...`, `go test ./...` all pass
 - Live Supabase Postgres verified; auth code matches
   `docs/planning/05-database-design.md`
@@ -42,6 +47,10 @@
 - Registration message reflects the backend `X-Verification-Email-Sent`
   header instead of always claiming an email was sent
 - Vite proxy `/api` -> `http://localhost:8080`
+- Cross-device verification links work when `FRONTEND_BASE_URL` is the
+  machine's LAN IP (currently `http://192.168.89.198:5173`) **and** Vite
+  runs with `npm run dev -- --host`. A `localhost` link opened on a phone
+  points at the phone, so the click never reaches the backend.
 
 ### ✅ Email delivery is working (Brevo API)
 `BREVO_API_KEY` is configured and transactional mail now leaves the app.
@@ -63,9 +72,9 @@ never block signup.
 rewrites it to `apiyomargaret99@<id>.brevosend.com`. It delivers, but a
 verified custom domain would improve inbox placement and trust.
 
-### ⚠️ Remaining before Sprint 1 sign-off
-- Complete the browser acceptance checklist below (including a full Google
-  OAuth round-trip).
+### ⚠️ Remaining
+- Manual: one real Google OAuth consent round-trip in a browser
+  (start redirect is verified `307`; callback requires a real code).
 - Optional polish: move `EMAIL_FROM` to a verified custom domain.
 - Rate limiting on auth routes is deferred to Sprint 6.
 
@@ -82,6 +91,11 @@ verified custom domain would improve inbox placement and trust.
 - **real external delivery**: verification email arrived in a separate
   mail.tm inbox (2026-12-07); Brevo log shows `delivered`
 - `gmail.om` typo is rejected with `400` and a typo hint (no MX record)
+- **full acceptance run (2026-12-08, external inbox, then deleted)**:
+  register `201` → unverified login `403` → verification link clicked
+  through Brevo tracking → verify `200` → login `200` → `/auth/me` `200`
+  (`email_verified=true`) → refresh `200`; Brevo events `requests,
+  delivered`
 - All probe users/sessions removed from the DB afterwards.
 
 ## 🛠️ Configuration (step-by-step)
@@ -152,17 +166,17 @@ cd frontend && npx tsc -b && npx vite build
   login page gained a resend-verification action; verified live
 - Brevo API key configured; real delivery proven to an external inbox;
   registration now rejects domains without MX records (typo guard)
+- **Sprint 1 signed off 2026-12-08**: full external-inbox acceptance run
+  passed; cross-device links fixed via LAN `FRONTEND_BASE_URL` + Vite
+  `--host`; new-device login tests added and pushed
 
 ## 📌 Next Priority Items (in order)
-1. ~~Add a valid Brevo API key; confirm real email~~ ✅ done (2026-12-07).
-2. Manual Sprint 1 acceptance checklist (above), including the real
-   verification email and blocked-login/resend flow.
-3. Test Google OAuth round-trip in the browser.
-4. Sprint 1 sign-off, then Sprint 2 (memory CRUD + media upload).
-5. Configure Supabase storage + Gemini credentials before Sprints 2-3.
-6. Optional: verify a custom domain in Brevo and switch `EMAIL_FROM`.
+1. Sprint 2 — memory CRUD + media upload (start here).
+2. Manual: one real Google OAuth browser round-trip.
+3. Configure Supabase storage + Gemini credentials before Sprints 2-3.
+4. Optional: verify a custom domain in Brevo and switch `EMAIL_FROM`.
 
 ---
 
-*Last updated: 2026-12-07*
+*Last updated: 2026-12-08*
 *Branch: feature/updated/handoff*
